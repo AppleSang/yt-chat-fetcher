@@ -9,22 +9,28 @@
     :root { --avatar-size: 140px; }
     html,body{ height:100%; margin:0; font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial; background-color: transparent; }
 
-    .stage { height:100%; display:flex; align-items:flex-end; justify-content:center; padding-bottom:20px; box-sizing:border-box; }
+    /* Box text đặt tại 72% chiều cao (giữa + 22%) để dùng được ở nhiều độ phân giải OBS. */
+    .stage { position: relative; height:100%; box-sizing:border-box; }
 
     #msg-container {
-      position: relative;
+      position: absolute;
+      top: 72%;
+      left: 50%;
+      transform: translate(-50%, -50%);
       display: inline-block;
       padding: 28px 24px 20px 24px;
       border-radius: 60px 0 60px 0;
       max-width: 80%;
+      box-sizing: border-box;
       text-align: center;
       background-size: cover;
       background-position: center;
       background-repeat: no-repeat;
-      margin-bottom: 10px;
+      margin: 0;
       overflow: visible;
       background: rgba(255,255,255,0.9);
       box-shadow: 0 6px 20px rgba(0,0,0,0.06);
+      z-index: 10;
     }
 
     #msg {
@@ -69,24 +75,26 @@
     }
     .example.show { max-height: 2em; opacity: 1; }
 
-    /* Avatar fixed giữa trang */
+    /* Avatar bay kiểu DVD, nằm dưới box text. */
     .avatar-fixed {
       position: fixed;
-      top: 50%;
-      left: 50%;
-      transform: translate(-50%, -50%);
+      top: 0;
+      left: 0;
+      transform: translate3d(0, 0, 0);
       width: var(--avatar-size);
       height: var(--avatar-size);
       border-radius: 50%;
       display: none;
       align-items: center;
       justify-content: center;
-      z-index: 99999;
+      z-index: 5;
       box-shadow: 0 12px 40px rgba(0,0,0,0.25);
       background: rgba(255,255,255,0.85);
       padding: 6px;
+      box-sizing: border-box;
       backdrop-filter: blur(6px);
       pointer-events: none;
+      will-change: transform;
     }
     .avatar-fixed img { width:100%; height:100%; object-fit:cover; border-radius:50%; display:block; backface-visibility:hidden; }
     .spin { animation: spin 3s linear infinite; }
@@ -107,6 +115,7 @@
     </div>
   </div>
 
+  <script src="live-detector.js"></script>
   <script>
     const translations = {
       vi: {
@@ -204,25 +213,96 @@
     if (identifier && identifier.startsWith('@')) identifier = identifier.substring(1);
 
     async function fetchWithTimeout(url, options = {}, timeout = TIMEOUT){
-      return Promise.race([
-        fetch(url, options),
-        new Promise((_, reject) => setTimeout(() => reject(new Error("Request Timeout")), timeout))
-      ]);
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeout);
+      try {
+        return await fetch(url, {
+          ...options,
+          cache: options.cache || 'no-store',
+          signal: controller.signal
+        });
+      } finally {
+        clearTimeout(timer);
+      }
     }
 
-    async function resolveChannelId(id){
-      if (!id) return null;
-      if (/^UC[0-9A-Za-z_-]{22}$/.test(id)) return id;
+    function extractChannelIdFromHtml(html){
+      try {
+        const detector = window.YTLiveDetector;
+        if (detector && typeof detector.extractJson === 'function') {
+          const data = detector.extractJson(html, 'ytInitialData');
+          const candidates = [
+            data?.metadata?.channelMetadataRenderer?.externalId,
+            data?.metadata?.channelMetadataRenderer?.channelId,
+            data?.header?.c4TabbedHeaderRenderer?.channelId,
+            data?.header?.pageHeaderRenderer?.channelId
+          ];
+          for (const candidate of candidates) {
+            if (typeof candidate === 'string' && /^UC[0-9A-Za-z_-]{22}$/.test(candidate)) return candidate;
+          }
+        }
+      } catch (e) {
+        console.warn("extractChannelIdFromHtml JSON error:", e.message);
+      }
+
+      const canonical = html.match(/<link[^>]+rel=["']canonical["'][^>]*href=["']https:\/\/www\.youtube\.com\/channel\/(UC[0-9A-Za-z_-]{22})["']/i)
+        || html.match(/<link[^>]+href=["']https:\/\/www\.youtube\.com\/channel\/(UC[0-9A-Za-z_-]{22})["'][^>]*rel=["']canonical["']/i);
+      if (canonical) return canonical[1];
+
+      const externalId = html.match(/"externalId"\s*:\s*"(UC[0-9A-Za-z_-]{22})"/);
+      return externalId ? externalId[1] : null;
+    }
+
+    async function resolveChannelId(rawId){
+      if (!rawId) return null;
+      let input = String(rawId).trim();
+      if (!input) return null;
+      if (/^UC[0-9A-Za-z_-]{22}$/.test(input)) return input;
+
+      let handle = input;
+      try {
+        const hasProtocol = /^https?:\/\//i.test(input);
+        const isYoutubeHost = /^(?:www\.|m\.)?youtube\.com\//i.test(input);
+        const url = new URL(
+          hasProtocol ? input
+            : isYoutubeHost ? `https://${input}`
+            : `https://www.youtube.com/${input.replace(/^\/+/, '')}`
+        );
+        const parts = url.pathname.split('/').filter(Boolean);
+        const channelIndex = parts.indexOf('channel');
+        if (channelIndex !== -1 && /^UC[0-9A-Za-z_-]{22}$/.test(parts[channelIndex + 1] || '')) {
+          return parts[channelIndex + 1];
+        }
+
+        const atHandle = parts.find(part => part.startsWith('@'));
+        if (atHandle) {
+          handle = atHandle;
+        } else {
+          const cIndex = parts.indexOf('c');
+          const userIndex = parts.indexOf('user');
+          if (cIndex !== -1 && parts[cIndex + 1]) handle = parts[cIndex + 1];
+          else if (userIndex !== -1 && parts[userIndex + 1]) handle = parts[userIndex + 1];
+        }
+      } catch (e) {
+        // Không phải URL; thử coi input là handle bên dưới.
+      }
+
+      handle = handle.replace(/^@/, '').split(/[/?#]/)[0].trim();
+      if (!handle) return null;
+
       const urls = [
-        "https://www.youtube.com/@" + id,
-        "https://www.youtube.com/c/" + id
+        `https://www.youtube.com/@${encodeURIComponent(handle)}`,
+        `https://www.youtube.com/c/${encodeURIComponent(handle)}`,
+        `https://www.youtube.com/user/${encodeURIComponent(handle)}`
       ];
+
       for (const url of urls) {
         try {
           const res = await fetchWithTimeout(proxy + encodeURIComponent(url) + "&raw=true");
+          if (!res.ok) continue;
           const html = await res.text();
-          const match = html.match(/rel=["']canonical["'] href=["']https:\/\/www\.youtube\.com\/channel\/(UC[\w-]{22})["']/i);
-          if (match) return match[1];
+          const channelId = extractChannelIdFromHtml(html);
+          if (channelId) return channelId;
         } catch (e) {
           console.warn("resolveChannelId error:", e.message);
         }
@@ -230,37 +310,29 @@
       return null;
     }
 
-    // 🛠️ HÀM CHECK LIVE KIỂM TRA PHẢI CÓ "isLive":true THÌ MỚI ĐẨY ĐI
+    // Chỉ tin cấu trúc ytInitialData/ytInitialPlayerResponse, không quét videoId
+    // bừa trong toàn bộ HTML (recommended/sidebar có thể chứa video khác).
     async function checkLive(channelId){
       try {
         const targetUrl = `https://www.youtube.com/channel/${channelId}/live`;
-        // Lấy mã HTML thô hoàn toàn từ proxy Vercel
         const res = await fetchWithTimeout(proxy + encodeURIComponent(targetUrl) + "&raw=true");
-        
-        if (res.status === 301 || res.status === 302 || res.status === 404) return null;
+
+        if (!res.ok || res.status === 301 || res.status === 302 || res.status === 404) return null;
 
         const htmlContent = await res.text();
+        if (!htmlContent) return null;
 
-        // 1. KIỂM TRA ĐIỀU KIỆN TIÊN QUYẾT: Dữ liệu raw bắt buộc phải chứa dấu hiệu đang Live
-        const hasLiveSignal = htmlContent.includes('"isLive":true') || htmlContent.includes('"isLiveStream":true') || htmlContent.includes('iconType":"LIVE"');
-        
-        if (!hasLiveSignal) {
-          return null; // Trả về null ngay nếu kiểm tra thấy đang Offline (isLive = false)
+        if (!window.YTLiveDetector || typeof window.YTLiveDetector.detectFromHtml !== 'function') {
+          console.warn("YTLiveDetector chưa được tải.");
+          return null;
         }
 
-        // 2. NẾU ĐANG LIVE (TRUE): Thực hiện quét bóc tách lấy videoId tương ứng
-        // Quét dựa trên API của nút Like (như bạn yêu cầu)
-        const likeRegex = /"apiUrl"\s*:\s*"\/youtubei\/v1\/like\/like".*?"videoId"\s*:\s*"([\w-]{11})"/s;
-        const match = htmlContent.match(likeRegex);
-        if (match && match[1]) {
-          return match[1]; 
-        }
+        const result = window.YTLiveDetector.detectFromHtml(htmlContent, {
+          channel: identifier,
+          channelId
+        });
 
-        // Dự phòng: Quét watchEndpoint phòng live chính thức
-        const ytCommandMatch = htmlContent.match(/"watchEndpoint"\s*:\s*\{\s*"videoId"\s*:\s*"([\w-]{11})"/);
-        if (ytCommandMatch && ytCommandMatch[1]) {
-          return ytCommandMatch[1];
-        }
+        return result && result.isLive && result.videoId ? result : null;
       } catch (e) {
         console.warn("checkLive error:", e.message);
       }
@@ -298,11 +370,112 @@
       if (container) setRandomBackground(container);
     });
 
+    const avatarMotion = {
+      rafId: 0,
+      running: false,
+      lastTime: 0,
+      x: 0,
+      y: 0,
+      vx: 0,
+      vy: 0,
+      width: 0,
+      height: 0
+    };
+
+    function measureAvatarMotion(){
+      const wrapper = document.getElementById('avatar-fixed');
+      if (!wrapper) return;
+      avatarMotion.width = wrapper.offsetWidth || 0;
+      avatarMotion.height = wrapper.offsetHeight || 0;
+    }
+
+    function setAvatarTransform(){
+      const wrapper = document.getElementById('avatar-fixed');
+      if (!wrapper) return;
+      wrapper.style.transform = `translate3d(${avatarMotion.x}px, ${avatarMotion.y}px, 0)`;
+    }
+
+    function clampAvatarMotion(){
+      const maxX = Math.max(0, window.innerWidth - avatarMotion.width);
+      const maxY = Math.max(0, window.innerHeight - avatarMotion.height);
+      avatarMotion.x = Math.min(Math.max(0, avatarMotion.x), maxX);
+      avatarMotion.y = Math.min(Math.max(0, avatarMotion.y), maxY);
+      setAvatarTransform();
+    }
+
+    function avatarTick(now){
+      if (!avatarMotion.running) return;
+      if (!avatarMotion.lastTime) avatarMotion.lastTime = now;
+      const delta = Math.min(0.05, (now - avatarMotion.lastTime) / 1000);
+      avatarMotion.lastTime = now;
+
+      const maxX = Math.max(0, window.innerWidth - avatarMotion.width);
+      const maxY = Math.max(0, window.innerHeight - avatarMotion.height);
+      avatarMotion.x += avatarMotion.vx * delta;
+      avatarMotion.y += avatarMotion.vy * delta;
+
+      if (avatarMotion.x <= 0) {
+        avatarMotion.x = 0;
+        avatarMotion.vx = Math.abs(avatarMotion.vx);
+      } else if (avatarMotion.x >= maxX) {
+        avatarMotion.x = maxX;
+        avatarMotion.vx = -Math.abs(avatarMotion.vx);
+      }
+
+      if (avatarMotion.y <= 0) {
+        avatarMotion.y = 0;
+        avatarMotion.vy = Math.abs(avatarMotion.vy);
+      } else if (avatarMotion.y >= maxY) {
+        avatarMotion.y = maxY;
+        avatarMotion.vy = -Math.abs(avatarMotion.vy);
+      }
+
+      setAvatarTransform();
+      avatarMotion.rafId = requestAnimationFrame(avatarTick);
+    }
+
+    function stopAvatarBounce(){
+      avatarMotion.running = false;
+      avatarMotion.lastTime = 0;
+      if (avatarMotion.rafId) {
+        cancelAnimationFrame(avatarMotion.rafId);
+        avatarMotion.rafId = 0;
+      }
+    }
+
+    function startAvatarBounce(){
+      const wrapper = document.getElementById('avatar-fixed');
+      if (!wrapper || wrapper.style.display === 'none') return;
+
+      stopAvatarBounce();
+      measureAvatarMotion();
+      if (!avatarMotion.width || !avatarMotion.height) return;
+
+      avatarMotion.x = Math.max(0, (window.innerWidth - avatarMotion.width) / 2);
+      avatarMotion.y = Math.max(0, (window.innerHeight - avatarMotion.height) / 2);
+
+      const speed = Math.max(35, Math.min(window.innerWidth, window.innerHeight) * 0.06);
+      const angle = Math.random() * Math.PI * 2;
+      avatarMotion.vx = Math.cos(angle) * speed;
+      avatarMotion.vy = Math.sin(angle) * speed;
+      avatarMotion.lastTime = 0;
+      avatarMotion.running = true;
+      setAvatarTransform();
+      avatarMotion.rafId = requestAnimationFrame(avatarTick);
+    }
+
+    window.addEventListener('resize', () => {
+      if (!avatarMotion.running) return;
+      measureAvatarMotion();
+      clampAvatarMotion();
+    });
+
     function showAvatarFixed(url, spinning = true){
       const wrapper = document.getElementById('avatar-fixed');
       const img = document.getElementById('avatar-img');
       if (!wrapper || !img) return;
       if (!url) {
+        stopAvatarBounce();
         wrapper.style.display = 'none';
         img.src = '';
         img.classList.remove('spin');
@@ -311,6 +484,7 @@
       img.src = url;
       wrapper.style.display = 'flex';
       if (spinning) img.classList.add('spin'); else img.classList.remove('spin');
+      startAvatarBounce();
     }
 
     function updateMsg(text){
@@ -412,11 +586,12 @@
         countdownTimer = null;
       }
       if (showMsg) updateMsg(t('gettingLive'));
-      const vid = await checkLive(chId);
+      const live = await checkLive(chId);
 
-      if (vid && vid.length === 11) {
+      if (live && live.videoId && /^[A-Za-z0-9_-]{11}$/.test(live.videoId)) {
+        console.info("[yt-chat-fetcher] Live detected: " + live.videoId + (live.title ? " — " + live.title : ""));
         showAvatarFixed(null, false);
-        window.location.href = `https://www.youtube.com/live_chat?is_popout=1&v=${vid}`;
+        window.location.href = `https://www.youtube.com/live_chat?is_popout=1&v=${live.videoId}`;
       } else {
         startCountdown(chId, intervalSec);
       }
