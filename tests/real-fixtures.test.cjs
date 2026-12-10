@@ -67,3 +67,12 @@ test('real channel /streams tab returns multiple unique live streams', skipUnles
   assert.ok(ids.includes('4t4AQ15yj1M'));
   assert.ok(result.streams.every((stream) => /^[A-Za-z0-9_-]{11}$/.test(stream.videoId)));
 });
+
+test('real channel /streams tab exposes the newest stream for the retry fallback', skipUnless('yt-streams-lofi.html'), () => {
+  const result = detector.detectLatestStreamFromHtml(fixture('yt-streams-lofi.html'), { channel: 'LofiGirl' });
+
+  assert.equal(result.videoId, '4t4AQ15yj1M');
+  assert.match(result.title, /christmas lofi radio/i);
+  assert.equal(result.url, 'https://www.youtube.com/watch?v=4t4AQ15yj1M');
+  assert.equal(result.channel, 'Lofi Girl');
+});

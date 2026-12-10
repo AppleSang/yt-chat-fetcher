@@ -127,6 +127,8 @@
         channelNotFound: { emoji: '❌', text: " Không tìm thấy kênh '{identifier}'. Vui lòng kiểm tra lại!" },
         exampleUrl: { text: 'Ví dụ URL:' },
         streamNotFound: { emoji: '👀', text: ' Chưa tìm thấy livestream, thử lại sau {seconds} giây...' },
+        streamGuess: { text: 'Ehmmmm, Youtube không cho tôi thấy stream rồi, tôi nghĩ là {title}' },
+        latestStreamFallback: { text: 'stream mới nhất' },
         retrying: { emoji: '🔁', text: ' Đang thử lại...' },
         gettingLive: { emoji: '🟡', text: ' Đang kiểm tra livestream...' },
         obsPermissionWarning: { emoji: '⚠️', text: ' OBS: hãy đặt Page permissions thành Read OBS Data ở trong Properties của Browser Source.' },
@@ -141,6 +143,8 @@
         channelNotFound: { emoji: '❌', text: " Cannot find channel '{identifier}'. Please check it again!" },
         exampleUrl: { text: 'Example URL:' },
         streamNotFound: { emoji: '👀', text: ' Stream not found, retrying in {seconds} seconds...' },
+        streamGuess: { text: "Ehmmmm, YouTube won't show me the stream, I think it's {title}" },
+        latestStreamFallback: { text: 'the latest stream' },
         retrying: { emoji: '🔁', text: ' Retrying...' },
         gettingLive: { emoji: '🟡', text: ' Getting livestream code...'},
         obsPermissionWarning: { emoji: '⚠️', text: ' OBS: Set the Page permissions to "Read OBS Data" in the Browser Source properties.' },
@@ -149,6 +153,16 @@
     };
 
     let language = 'en';
+
+    function escapeHtml(value) {
+      return String(value == null ? '' : value).replace(/[&<>"']/g, (char) => ({
+        '&': '&amp;',
+        '<': '&lt;',
+        '>': '&gt;',
+        '"': '&quot;',
+        "'": '&#39;'
+      })[char]);
+    }
 
     function t(key, values = {}) {
       const entry = translations[language][key] || translations.en[key] || key;
@@ -159,6 +173,11 @@
         return `${emoji}<span class="grad">${text}</span>${suffix}`;
       }
       return entry.replace(/\{(\w+)\}/g, (_, name) => values[name] ?? `{${name}}`);
+    }
+
+    function tText(key) {
+      const entry = translations[language][key] || translations.en[key] || key;
+      return (typeof entry === 'object' ? entry.text : entry).trim();
     }
 
     async function detectLanguageByIp() {
@@ -335,6 +354,31 @@
         return result && result.isLive && result.videoId ? result : null;
       } catch (e) {
         console.warn("checkLive error:", e.message);
+      }
+      return null;
+    }
+
+    async function fetchLatestStream(channelId){
+      try {
+        const targetUrl = `https://www.youtube.com/channel/${channelId}/streams`;
+        const res = await fetchWithTimeout(proxy + encodeURIComponent(targetUrl) + "&raw=true");
+
+        if (!res.ok || res.status === 301 || res.status === 302 || res.status === 404) return null;
+
+        const htmlContent = await res.text();
+        if (!htmlContent) return null;
+
+        if (!window.YTLiveDetector || typeof window.YTLiveDetector.detectLatestStreamFromHtml !== 'function') {
+          console.warn("YTLiveDetector không hỗ trợ fallback tab Streams.");
+          return null;
+        }
+
+        return window.YTLiveDetector.detectLatestStreamFromHtml(htmlContent, {
+          channel: identifier,
+          channelId
+        });
+      } catch (e) {
+        console.warn("fetchLatestStream error:", e.message);
       }
       return null;
     }
@@ -562,19 +606,52 @@
     }
 
     let countdownTimer = null;
+    let liveCheckAttempts = 0;
+    let latestStreamFallback = null;
+    let latestStreamPromise = null;
 
-    function startCountdown(chId, sec){
+    async function getLatestStreamFallback(channelId){
+      if (latestStreamFallback && latestStreamFallback.videoId) return latestStreamFallback;
+      if (latestStreamPromise) return latestStreamPromise;
+
+      latestStreamPromise = fetchLatestStream(channelId)
+        .then((result) => {
+          if (result && /^[A-Za-z0-9_-]{11}$/.test(result.videoId || '')) {
+            latestStreamFallback = result;
+          }
+          return latestStreamFallback;
+        })
+        .catch((e) => {
+          console.warn("getLatestStreamFallback error:", e.message);
+          return latestStreamFallback;
+        })
+        .finally(() => {
+          latestStreamPromise = null;
+        });
+
+      return latestStreamPromise;
+    }
+
+    function redirectToLiveChat(videoId, source){
+      if (!videoId || !/^[A-Za-z0-9_-]{11}$/.test(videoId)) return false;
+      console.info("[yt-chat-fetcher] " + (source || "Live") + " detected: " + videoId);
+      showAvatarFixed(null, false);
+      window.location.href = `https://www.youtube.com/live_chat?is_popout=1&v=${videoId}`;
+      return true;
+    }
+
+    function startCountdown(chId, sec, keepMessage = false){
       if (countdownTimer) clearInterval(countdownTimer);
       let s = sec;
-      updateMsg(t('streamNotFound', { seconds: s }));
+      if (!keepMessage) updateMsg(t('streamNotFound', { seconds: s }));
       countdownTimer = setInterval(async ()=>{
         s--;
         if (s > 0) {
-          updateMsg(t('streamNotFound', { seconds: s }));
+          if (!keepMessage) updateMsg(t('streamNotFound', { seconds: s }));
         } else {
           clearInterval(countdownTimer);
           countdownTimer = null;
-          updateMsg(t('retrying'));
+          if (!keepMessage) updateMsg(t('retrying'));
           fetchLiveChat(chId, false);
         }
       }, 1000);
@@ -585,16 +662,36 @@
         clearInterval(countdownTimer);
         countdownTimer = null;
       }
+      liveCheckAttempts += 1;
       if (showMsg) updateMsg(t('gettingLive'));
       const live = await checkLive(chId);
 
       if (live && live.videoId && /^[A-Za-z0-9_-]{11}$/.test(live.videoId)) {
         console.info("[yt-chat-fetcher] Live detected: " + live.videoId + (live.title ? " — " + live.title : ""));
-        showAvatarFixed(null, false);
-        window.location.href = `https://www.youtube.com/live_chat?is_popout=1&v=${live.videoId}`;
-      } else {
-        startCountdown(chId, intervalSec);
+        redirectToLiveChat(live.videoId, "Live");
+        return;
       }
+
+      const shouldUseFallback = liveCheckAttempts >= 15;
+      let fallback = null;
+      if (shouldUseFallback) {
+        fallback = await getLatestStreamFallback(chId);
+      }
+
+      if (liveCheckAttempts >= 17 && fallback && fallback.videoId) {
+        console.info("[yt-chat-fetcher] Dùng stream mới nhất sau " + liveCheckAttempts + " lần thử: " + fallback.videoId + (fallback.title ? " — " + fallback.title : ""));
+        redirectToLiveChat(fallback.videoId, "Fallback");
+        return;
+      }
+
+      if (shouldUseFallback && fallback && fallback.videoId) {
+        const fallbackTitle = fallback.title || tText('latestStreamFallback');
+        updateMsg(t('streamGuess', { title: escapeHtml(fallbackTitle) }));
+        startCountdown(chId, intervalSec, true);
+        return;
+      }
+
+      startCountdown(chId, intervalSec);
     }
 
     let hasStartedFetching = false;

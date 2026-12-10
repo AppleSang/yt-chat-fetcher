@@ -40,6 +40,7 @@
     billion: 1e9
   };
   var LIVE_TAB_HINTS = ['live', 'stream', 'trực tiếp', 'truc tiep', 'direct', 'ao vivo', '実況', 'ライブ', '实况', '실시간'];
+  var UPCOMING_RE = /upcoming|sắp diễn ra|sap dien ra|premiere|scheduled|đã lên lịch|da len lich/i;
 
   function isRecord(value) {
     return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -649,6 +650,107 @@
       .sort(function (a, b) { return tabScore(b) - tabScore(a); });
   }
 
+  function streamTabScore(tab) {
+    var score = 0;
+    var title = normalizeSpace(textOf(tab && tab.title)).toLowerCase();
+    for (var i = 0; i < LIVE_TAB_HINTS.length; i++) {
+      if (title.indexOf(LIVE_TAB_HINTS[i]) !== -1) {
+        score += 100;
+        break;
+      }
+    }
+    if (tab && tab.selected === true) score += 10;
+    return score;
+  }
+
+  function itemIsUpcoming(item) {
+    var lockup = item && item.lockupViewModel ? item.lockupViewModel : item;
+    if (!isRecord(lockup)) return false;
+
+    var overlays = [];
+    var thumbnailViewModel = getPath(lockup, ['contentImage', 'thumbnailViewModel']);
+    if (thumbnailViewModel && Array.isArray(thumbnailViewModel.overlays)) {
+      overlays = overlays.concat(thumbnailViewModel.overlays);
+    }
+    if (Array.isArray(lockup.thumbnailOverlays)) overlays = overlays.concat(lockup.thumbnailOverlays);
+
+    for (var i = 0; i < overlays.length; i++) {
+      var overlay = overlays[i];
+      if (!isRecord(overlay)) continue;
+
+      var bottom = overlay.thumbnailBottomOverlayViewModel;
+      if (bottom && Array.isArray(bottom.badges)) {
+        for (var b = 0; b < bottom.badges.length; b++) {
+          var badge = bottom.badges[b];
+          var viewModel = badge && badge.thumbnailBadgeViewModel ? badge.thumbnailBadgeViewModel : badge;
+          if (isRecord(viewModel) && UPCOMING_RE.test(textOf(viewModel.text))) return true;
+        }
+      }
+
+      var directBadge = overlay.thumbnailOverlayBadgeViewModel;
+      if (directBadge) {
+        var directViewModel = directBadge.thumbnailBadgeViewModel || directBadge;
+        if (isRecord(directViewModel) && UPCOMING_RE.test(textOf(directViewModel.text))) return true;
+      }
+    }
+
+    var rows = getPath(lockup, ['metadata', 'lockupMetadataViewModel', 'metadata', 'contentMetadataViewModel', 'metadataRows']);
+    if (Array.isArray(rows)) {
+      for (var r = 0; r < rows.length; r++) {
+        var parts = rows[r] && rows[r].metadataParts;
+        if (!Array.isArray(parts)) continue;
+        for (var p = 0; p < parts.length; p++) {
+          if (UPCOMING_RE.test(textOf(parts[p] && parts[p].text))) return true;
+        }
+      }
+    }
+
+    return false;
+  }
+
+  /**
+   * Newest entry in the channel's Streams/Live tab. This is used only as a
+   * last-resort fallback when /live cannot be confirmed after many retries.
+   * It deliberately does not require a LIVE badge because the newest item may
+   * be a recently ended stream.
+   */
+  function detectLatestStream(data, fallbackChannel) {
+    if (!isRecord(data)) return null;
+
+    var channel = getChannelTitle(data) || fallbackChannel || null;
+    var tabs = getTabRenderers(data).filter(function (tab) {
+      return streamTabScore(tab) >= 100;
+    }).sort(function (a, b) {
+      return streamTabScore(b) - streamTabScore(a);
+    });
+
+    for (var t = 0; t < tabs.length; t++) {
+      var items = [];
+      collectItemsFromNode(tabs[t].content, items);
+
+      for (var i = 0; i < items.length; i++) {
+        var item = items[i];
+        if (itemIsUpcoming(item)) continue;
+
+        var videoId = chooseVideoId(item);
+        if (!videoId) continue;
+
+        var isLive = itemIsLive(item);
+        return {
+          channel: channel,
+          videoId: videoId,
+          title: getTitleFromItem(item) || null,
+          viewerCount: getViewerCountFromItem(item),
+          isLive: isLive,
+          status: isLive ? 'LIVE' : 'STREAM',
+          url: 'https://www.youtube.com/watch?v=' + videoId
+        };
+      }
+    }
+
+    return null;
+  }
+
   function makeStream(videoId, title, viewerCount, channel) {
     return {
       videoId: videoId,
@@ -801,6 +903,42 @@
     };
   }
 
+  function detectLatestStreamFromHtml(html, options) {
+    var checkedAt = new Date().toISOString();
+    var opts = isRecord(options) ? options : {};
+    var fallbackChannel = normalizeChannel(opts.channel || opts.channelId || opts.identifier || null);
+
+    try {
+      var data = extractJson(html, 'ytInitialData');
+      if (!data) return null;
+
+      // /streams normally renders the channel tabs. If YouTube redirects it
+      // to a watch page for a current live, expose that current video too.
+      var player = extractJson(html, 'ytInitialPlayerResponse');
+      var watch = detectWatch(data, player, fallbackChannel);
+      if (watch.streams.length) {
+        var liveStream = watch.streams[0];
+        return {
+          channel: liveStream.channel,
+          videoId: liveStream.videoId,
+          title: liveStream.title,
+          viewerCount: liveStream.viewerCount,
+          isLive: true,
+          status: 'LIVE',
+          url: liveStream.url,
+          checkedAt: checkedAt
+        };
+      }
+
+      var latest = detectLatestStream(data, fallbackChannel);
+      if (!latest) return null;
+      latest.checkedAt = checkedAt;
+      return latest;
+    } catch (error) {
+      return null;
+    }
+  }
+
   function detectFromHtml(html, options) {
     var checkedAt = new Date().toISOString();
     var opts = isRecord(options) ? options : {};
@@ -839,6 +977,7 @@
 
   return {
     detectFromHtml: detectFromHtml,
+    detectLatestStreamFromHtml: detectLatestStreamFromHtml,
     extractJson: extractJson,
     parseViewerCount: parseViewerCount
   };

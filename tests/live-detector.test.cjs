@@ -602,3 +602,83 @@ test('invalid video IDs are rejected', () => {
   assert.equal(result.isLive, false);
   assert.deepEqual(result.streams, []);
 });
+
+test('latest stream fallback uses the newest non-upcoming item from the stream tab', () => {
+  const data = channelData({
+    tabs: [
+      channelTab({
+        title: 'Home',
+        selected: true,
+        items: [
+          richItem(lockup({ id: 'homevideos1', title: 'Home video', isLive: false, badgeText: '12:00' }))
+        ]
+      }),
+      channelTab({
+        title: 'Streams',
+        selected: false,
+        items: [
+          richItem(lockup({ id: 'upcoming001', title: 'Scheduled stream', isLive: false, badgeText: 'UPCOMING' })),
+          richItem(lockup({ id: 'newestid001', title: 'Newest stream', isLive: false, badgeText: '2:00:00' })),
+          richItem(lockup({ id: 'olderid0001', title: 'Older stream', isLive: false, badgeText: '1:00:00' }))
+        ]
+      })
+    ]
+  });
+  const result = detector.detectLatestStreamFromHtml(htmlWithData(data), { channel: 'sangtraan' });
+
+  assert.equal(result.videoId, 'newestid001');
+  assert.equal(result.title, 'Newest stream');
+  assert.equal(result.url, 'https://www.youtube.com/watch?v=newestid001');
+  assert.equal(result.isLive, false);
+});
+
+test('latest stream fallback never borrows a video from a non-stream tab', () => {
+  const data = channelData({
+    tabs: [
+      channelTab({
+        title: 'Home',
+        selected: true,
+        items: [
+          richItem(lockup({ id: 'homevideos1', title: 'Home video', isLive: false, badgeText: '12:00' }))
+        ]
+      }),
+      channelTab({
+        title: 'Streams',
+        selected: false,
+        items: [
+          richItem(lockup({ id: 'upcoming001', title: 'Scheduled stream', isLive: false, badgeText: 'UPCOMING' }))
+        ]
+      })
+    ]
+  });
+
+  assert.equal(detector.detectLatestStreamFromHtml(htmlWithData(data)), null);
+});
+
+test('latest stream fallback returns null when the stream tab has no usable video', () => {
+  const data = channelData({
+    tabs: [
+      channelTab({
+        title: 'Streams',
+        items: [
+          {
+            richItemRenderer: {
+              content: {
+                lockupViewModel: {
+                  metadata: {
+                    lockupMetadataViewModel: {
+                      title: { content: 'Broken entry' }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        ]
+      })
+    ]
+  });
+
+  assert.equal(detector.detectLatestStreamFromHtml(htmlWithData(data)), null);
+  assert.equal(detector.detectLatestStreamFromHtml('<html>no data</html>'), null);
+});
